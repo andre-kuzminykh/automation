@@ -8,6 +8,12 @@
   },
   "slides": [
     {
+      "id": 0,
+      "slug": "00_level_starter",
+      "title": "Starter level",
+      "narration": "Starter level. It looks like AI isn't working for your business yet: either there's none, or it lives in individual employees' personal chats. That's normal — most companies start here. The risk is starting by buying tools: you end up with scattered pilots that change nothing. The right first step is a strategy: where AI will make the most money and in what order to get there. Below is the plan: every step raises your index and shows who will help. Start with the first one — build your AI strategy."
+    },
+    {
       "id": 1,
       "slug": "01_level_ai_enabled",
       "title": "AI-Enabled",

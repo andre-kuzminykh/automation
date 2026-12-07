@@ -8,7 +8,8 @@
 # Usage (on human-1):
 #   unset HEDRA_API_KEY                     # env var shadows ~/.hedra_key
 #   git pull --rebase origin claude/setup-gcloud-video-service-XKVf0
-#   bash levels/run.sh                      # all four
+#   bash levels/run.sh                      # all five (0..4)
+#   bash levels/run.sh 0 0                  # just the starter level
 #   bash levels/run.sh 1                    # just AI-Enabled, to listen first
 set -u
 cd "$(dirname "$0")/.."   # repo root
@@ -20,7 +21,7 @@ AI_MODEL_ID="26f0fc66-152b-40ab-abed-76c43df99bc8"
 VOICE_ID="${VOICE_ID:-}"
 BRANCH="claude/setup-gcloud-video-service-XKVf0"
 
-FROM="${1:-1}"
+FROM="${1:-0}"
 TO="${2:-${1:-4}}"
 
 echo "[preflight] credits:"
