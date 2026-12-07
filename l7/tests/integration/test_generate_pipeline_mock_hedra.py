@@ -384,3 +384,78 @@ def test_hedra_path_still_resolves_its_voice(fake_pipeline):
     code = _run_pipeline(fake_pipeline, mock)
     assert code == 0
     assert resolved, "Hedra path must still look the voice up"
+
+
+def test_elevenlabs_failure_is_recorded_not_a_traceback(fake_pipeline):
+    """A dead ElevenLabs key must fail the slide cleanly, not crash the run.
+
+    It used to escape the slide loop (only HedraError was caught), killing the
+    process with a traceback before the manifest recorded anything.
+    """
+    from l7.service.elevenlabs_client import ElevenLabsError
+
+    auto, l7 = fake_pipeline
+    _add_eleven_config(l7)
+    mock = MockHedra()
+    mock.create_audio_asset = lambda name: "audio_asset_1"
+    mock.upload_asset_binary = lambda asset_id, path, content_type=None: None
+
+    class DeadKey:
+        def synthesize(self, **_kw):
+            raise ElevenLabsError(
+                'POST /text-to-speech/v → 401: {"detail":{"status":"invalid_api_key"}}')
+
+    with patch("l7.service.generate.HedraClient", return_value=mock), \
+         patch("l7.service.generate.ElevenLabsClient", return_value=DeadKey()):
+        code = gen_mod.main([
+            "--lecture", "l7", "--no-git",
+            "--config", str(l7 / "data/config.json"),
+        ])
+
+    assert code != 0
+    manifest = json.loads((l7 / "data/manifest.json").read_text(encoding="utf-8"))
+    rec = manifest["slides"]["1"]
+    assert rec["status"] == "failed"
+    assert "invalid_api_key" in rec["error"]
+
+
+def test_check_keys_reports_each_provider(fake_pipeline, capsys):
+    from l7.service.elevenlabs_client import ElevenLabsError
+    from l7.service.hedra_client import HedraError
+
+    auto, l7 = fake_pipeline
+    _add_eleven_config(l7)
+
+    class DeadHedra(MockHedra):
+        def get_credits(self):
+            raise HedraError('GET /billing/credits → 403: "API Key is not valid"')
+
+    class GoodEleven:
+        def list_voices(self):
+            return [{"voice_id": "v"}]
+
+    with patch("l7.service.generate.HedraClient", return_value=DeadHedra()), \
+         patch("l7.service.generate.ElevenLabsClient", return_value=GoodEleven()):
+        code = gen_mod.main(["--lecture", "l7", "--check-keys",
+                             "--config", str(l7 / "data/config.json")])
+    out = capsys.readouterr().out
+    assert code == 2
+    assert "hedra:      INVALID" in out
+    assert "elevenlabs: OK" in out
+
+    class GoodHedra(MockHedra):
+        def get_credits(self):
+            return {"remaining": 1}
+
+    class DeadEleven:
+        def list_voices(self):
+            raise ElevenLabsError("GET /voices → 401: invalid_api_key")
+
+    with patch("l7.service.generate.HedraClient", return_value=GoodHedra()), \
+         patch("l7.service.generate.ElevenLabsClient", return_value=DeadEleven()):
+        code = gen_mod.main(["--lecture", "l7", "--check-keys",
+                             "--config", str(l7 / "data/config.json")])
+    out = capsys.readouterr().out
+    assert code == 2
+    assert "hedra:      OK" in out
+    assert "elevenlabs: INVALID" in out

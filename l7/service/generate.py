@@ -152,6 +152,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
              "config.elevenlabs.provider.",
     )
     p.add_argument(
+        "--check-keys",
+        action="store_true",
+        help="verify the Hedra key (and the ElevenLabs key when this lecture "
+             "uses it) against read-only endpoints, then exit 0 or 2",
+    )
+    p.add_argument(
         "--credits-available",
         action="store_true",
         help="print just the available credit count for this lecture's "
@@ -274,6 +280,26 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # --- Hedra setup ----------------------------------------------------------
     client = HedraClient()
+
+    if args.check_keys:
+        # Both keys, tested against cheap read-only endpoints, before anything is
+        # submitted. A dead key otherwise surfaces mid-run as a cascade of 401/403s.
+        ok = True
+        try:
+            client.get_credits()
+            print("hedra:      OK")
+        except HedraError as exc:
+            ok = False
+            print(f"hedra:      INVALID  {str(exc)[:160]}")
+        el_cfg_check = config.get("elevenlabs") or {}
+        if el_cfg_check.get("voice_id"):
+            try:
+                ElevenLabsClient().list_voices()
+                print("elevenlabs: OK")
+            except ElevenLabsError as exc:
+                ok = False
+                print(f"elevenlabs: INVALID  {str(exc)[:160]}")
+        return 0 if ok else 2
 
     if args.check_credits:
         try:
@@ -603,7 +629,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 aspect_ratio=config["hedra"]["aspect_ratio"],
                 workspace_id=workspace_id,
             )
-        except HedraError as exc:
+        except (HedraError, ElevenLabsError) as exc:
             log.error("slide_submit_failed", extra={"slide": slide.id, "err": str(exc)})
             manifest.merge_slide_result(
                 slide.id, status="failed", error=str(exc),

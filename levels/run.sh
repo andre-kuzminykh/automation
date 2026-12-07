@@ -24,6 +24,15 @@ BRANCH="claude/setup-gcloud-video-service-XKVf0"
 FROM="${1:-0}"
 TO="${2:-${1:-4}}"
 
+echo "[preflight] keys:"
+# A dead key used to fall through to "could not read the balance — continuing
+# anyway" and then fail every request. Nothing useful can happen without both.
+if ! python3 -m l7.service.generate --lecture levels --check-keys 2>/dev/null; then
+  echo "[preflight] ABORT: a key above is invalid. Write a fresh one to ~/.hedra_key"
+  echo "            or ~/.elevenlabs_key (in the terminal, not in chat) and re-run."
+  exit 2
+fi
+
 echo "[preflight] credits:"
 python3 -m l7.service.generate --lecture levels --check-credits 2>&1 | tail -12
 
