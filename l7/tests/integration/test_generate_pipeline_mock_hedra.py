@@ -656,3 +656,23 @@ def test_diagnostic_funded(fake_pipeline, capsys):
                           [{"kind": "funds_added", "amount": 25, "currency": "USD",
                             "created_at": "2026-12-07T10:00:00"}]), capsys)
     assert "Funded." in out and "funds_added" in out
+
+
+def test_audio_only_writes_mp3s_and_never_touches_hedra(fake_pipeline, capsys):
+    auto, l7 = fake_pipeline
+    _add_eleven_config(l7)
+
+    def _no_hedra(*_a, **_k):
+        raise AssertionError("--audio-only must not build any Hedra client")
+
+    eleven = MockEleven()
+    with patch("l7.service.generate.HedraClient", side_effect=_no_hedra), \
+         patch("l7.service.generate.HedraV3Client", side_effect=_no_hedra), \
+         patch("l7.service.generate.ElevenLabsClient", return_value=eleven):
+        code = gen_mod.main(["--lecture", "l7", "--audio-only", "--from", "2", "--to", "2",
+                             "--config", str(l7 / "data/config.json")])
+    assert code == 0
+    mp3 = l7 / "audio" / "2.mp3"
+    assert mp3.read_bytes() == b"ID3" + "narration two".encode("utf-8")
+    assert [c["text"] for c in eleven.calls] == ["narration two"]
+    assert "audio/2.mp3" in capsys.readouterr().out

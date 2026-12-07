@@ -38,3 +38,6 @@ htmlcov/
 
 # Detached run logs
 logs/
+
+# Narration mp3s made with --audio-only (inputs for a manual render)
+*/audio/

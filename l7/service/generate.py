@@ -153,6 +153,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
              "config.elevenlabs.provider.",
     )
     p.add_argument(
+        "--audio-only",
+        action="store_true",
+        help="synthesise the narration mp3s with ElevenLabs into <lecture>/audio/ "
+             "and stop — no Hedra call at all. For rendering the video by hand "
+             "in Hedra's web studio, which bills plan credits rather than the "
+             "v3 API wallet.",
+    )
+    p.add_argument(
         "--check-keys",
         action="store_true",
         help="verify the Hedra key (and the ElevenLabs key when this lecture "
@@ -535,6 +543,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             },
         )
         return 0
+
+    if args.audio_only:
+        el_cfg = config.get("elevenlabs") or {}
+        if not el_cfg.get("voice_id"):
+            log.error("audio_only_needs_elevenlabs")
+            return 2
+        try:
+            eleven = ElevenLabsClient()
+            stability = resolve_stability(el_cfg.get("stability"))
+        except ElevenLabsError as exc:
+            log.error("elevenlabs_init_failed", extra={"err": str(exc)})
+            return 2
+        out_dir = paths["videos_dir"].parent / "audio"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        failed = []
+        for slide in slides:
+            name = Path(slide.filename(filename_pattern)).with_suffix(".mp3").name
+            try:
+                audio = eleven.synthesize(
+                    text=slide.narration, voice_id=el_cfg["voice_id"],
+                    model_id=el_cfg.get("model_id", "eleven_multilingual_v2"),
+                    stability=stability,
+                    similarity_boost=el_cfg.get("similarity_boost"),
+                    style=el_cfg.get("style"), speed=el_cfg.get("speed"),
+                    use_speaker_boost=el_cfg.get("use_speaker_boost"),
+                    output_format=el_cfg.get("output_format", "mp3_44100_128"),
+                    language_code=el_cfg.get("language_code"))
+            except ElevenLabsError as exc:
+                log.error("audio_failed", extra={"slide": slide.id, "err": str(exc)})
+                failed.append(slide.id)
+                continue
+            (out_dir / name).write_bytes(audio)
+            # 128 kbps CBR: bytes * 8 / 128000 = seconds
+            print(f"  {out_dir.relative_to(paths['videos_dir'].parent.parent)}/{name}"
+                  f"   ~{len(audio) * 8 / 128000:.1f}s")
+        return 1 if failed else 0
 
     # --- Hedra API v3 ---------------------------------------------------------
     # Keys issued since Hedra moved to /v3 are "<key_id>:<secret>" and are not
