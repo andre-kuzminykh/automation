@@ -136,3 +136,19 @@ def test_error_classes_carry_over(v3_env):
 def test_output_without_url_is_an_error():
     with pytest.raises(HedraError, match="without an output url"):
         HedraV3Client.video_url({"status": "COMPLETED", "outputs": [{"status": "x"}]})
+
+
+def test_list_keys_and_transactions_paths(v3_env):
+    s = _session([
+        {"status": 200, "json": {"data": [{"key_id": "k_live_TESTKEYID",
+                                           "workspace_id": "999", "status": "active",
+                                           "kind": "secret"}], "next_cursor": None}},
+        {"status": 200, "json": {"data": [], "next_cursor": None}},
+    ])
+    c = HedraV3Client(session=s)
+    keys = c.list_keys()
+    assert s.request.call_args_list[0][0][1] == "https://api.hedra.com/v3/keys"
+    assert keys[0]["workspace_id"] == "999"
+    assert c.key_id == "k_live_TESTKEYID"          # the part before ':'
+    assert c.list_transactions() == []
+    assert s.request.call_args_list[1][0][1] == "https://api.hedra.com/v3/transactions"

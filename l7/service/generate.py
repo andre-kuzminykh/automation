@@ -225,6 +225,39 @@ def _parse_id_set(raw: str) -> set[int]:
 
 
 
+
+def _probe_elevenlabs(el_cfg: dict) -> tuple[bool, str]:
+    """Check the ElevenLabs key the way the render will use it.
+
+    Listing voices needs the voices_read permission, which a scoped key may
+    lack while still being perfectly able to synthesise. So probe with a
+    three-character synthesis on the configured voice: it proves the key,
+    the text_to_speech permission and that the voice exists in this account,
+    for a negligible slice of quota.
+    """
+    import re as _re
+    try:
+        stability = resolve_stability(el_cfg.get("stability"))
+        ElevenLabsClient().synthesize(
+            text="OK.", voice_id=el_cfg["voice_id"],
+            model_id=el_cfg.get("model_id", "eleven_multilingual_v2"),
+            stability=stability,
+            output_format=el_cfg.get("output_format", "mp3_44100_128"))
+        return True, f"elevenlabs: OK  (voice {el_cfg['voice_id']} speaks)"
+    except ElevenLabsError as exc:
+        msg = str(exc)
+        perm = _re.search(r"missing the permission (\w+)", msg)
+        if perm:
+            return False, (f"elevenlabs: KEY LACKS PERMISSION {perm.group(1)}  "
+                           "(re-create the key with Text to Speech allowed)")
+        if "invalid_api_key" in msg or "Invalid API key" in msg:
+            return False, "elevenlabs: INVALID KEY"
+        if "voice_not_found" in msg or "404" in msg:
+            return False, (f"elevenlabs: VOICE {el_cfg['voice_id']} NOT IN THIS "
+                           "ACCOUNT  (the key belongs to a different account)")
+        return False, f"elevenlabs: FAILED  {msg[:160]}"
+
+
 def _compress_in_place(src: Path, log) -> None:
     """Same ffmpeg recipe as the legacy path: Hedra's raw output is 30+ MB."""
     import subprocess
@@ -269,17 +302,22 @@ def _main_v3(*, args, config, paths, repo, manifest, all_slides, slides,
         ok = True
         try:
             bal = client.get_balance()
-            print(f"hedra:      OK  (v3, balance {bal.get('balance')} {bal.get('currency', '')})")
+            amount = float(bal.get("balance") or 0)
+            cur = bal.get("currency", "")
+            if amount <= 0:
+                ok = False
+                print(f"hedra:      KEY OK, API WALLET EMPTY  ({amount} {cur}) — "
+                      "v3 bills a separate API wallet, not plan credits; "
+                      "add funds to it in the Hedra console")
+            else:
+                print(f"hedra:      OK  (v3, API wallet {amount} {cur})")
         except HedraError as exc:
             ok = False
             print(f"hedra:      INVALID  {str(exc)[:160]}")
         if el_cfg.get("voice_id"):
-            try:
-                ElevenLabsClient().list_voices()
-                print("elevenlabs: OK")
-            except ElevenLabsError as exc:
-                ok = False
-                print(f"elevenlabs: INVALID  {str(exc)[:160]}")
+            el_ok, line = _probe_elevenlabs(el_cfg)
+            ok &= el_ok
+            print(line)
         return 0 if ok else 2
 
     if args.check_credits:
@@ -288,12 +326,49 @@ def _main_v3(*, args, config, paths, repo, manifest, all_slides, slides,
         except HedraError as exc:
             log.error("check_credits_failed", extra={"err": str(exc)})
             return 2
-        print(json.dumps(bal, ensure_ascii=False, indent=2))
-        print("\n--- what matters ---")
-        print(f"api: v3   balance: {bal.get('balance')} {bal.get('currency', '')}"
-              f"   spent: {bal.get('spent')}")
-        print("The v3 key itself selects the billed workspace; workspace_id in "
-              "config.json is not used on this path.")
+        amount = float(bal.get("balance") or 0)
+        cur = bal.get("currency", "")
+        print(f"API wallet balance: {amount} {cur}   spent: {bal.get('spent')}")
+
+        # Which workspace does this key bill? In v3 the key *is* the workspace:
+        # there is no per-request selector, so a key made in the wrong
+        # workspace reads that workspace's (possibly empty) wallet.
+        key_ws = None
+        try:
+            for k in client.list_keys():
+                if k.get("key_id") == client.key_id:
+                    key_ws = k.get("workspace_id")
+                    print(f"this key:  {k.get('key_id')}  name={k.get('name')!r}  "
+                          f"workspace_id={key_ws}  scopes={k.get('scopes')}")
+        except HedraError as exc:
+            print(f"keys:      could not list ({str(exc)[:120]})")
+
+        txs = []
+        try:
+            txs = client.list_transactions()
+            print(f"wallet transactions: {len(txs)}")
+            for t in txs[:10]:
+                print(f"   {t.get('created_at', '')[:19]}  {t.get('kind'):<16} "
+                      f"{t.get('amount')} {t.get('currency') or ''}")
+        except HedraError as exc:
+            print(f"transactions: could not list ({str(exc)[:120]})")
+
+        legacy_ws = str(config["hedra"].get("workspace_id") or "")
+        print("\n--- verdict ---")
+        if amount > 0:
+            print("Funded. Renders will bill this wallet.")
+        elif key_ws and legacy_ws and str(key_ws) != legacy_ws:
+            print(f"This key bills workspace {key_ws}, but the money was in "
+                  f"{legacy_ws}. Create the key inside workspace {legacy_ws} "
+                  f"(Hedra console, switch workspace first, then API keys).")
+        elif not txs:
+            print("This workspace's API wallet has never been funded. v3 bills "
+                  "the API wallet, which is separate from plan credits: money "
+                  "bought as plan credits does not show up here. Add funds to "
+                  "the API wallet in the Hedra console.")
+        else:
+            print("The wallet had activity but is empty now — it was spent or "
+                  "refunded. See the transactions above.")
         return 0
 
     if args.credits_available:
@@ -486,12 +561,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"hedra:      INVALID  {str(exc)[:160]}")
         el_cfg_check = config.get("elevenlabs") or {}
         if el_cfg_check.get("voice_id"):
-            try:
-                ElevenLabsClient().list_voices()
-                print("elevenlabs: OK")
-            except ElevenLabsError as exc:
-                ok = False
-                print(f"elevenlabs: INVALID  {str(exc)[:160]}")
+            el_ok, line = _probe_elevenlabs(el_cfg_check)
+            ok &= el_ok
+            print(line)
         return 0 if ok else 2
 
     if args.check_credits:

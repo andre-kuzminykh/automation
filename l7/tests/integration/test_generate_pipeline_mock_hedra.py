@@ -431,8 +431,8 @@ def test_check_keys_reports_each_provider(fake_pipeline, capsys):
             raise HedraError('GET /billing/credits → 403: "API Key is not valid"')
 
     class GoodEleven:
-        def list_voices(self):
-            return [{"voice_id": "v"}]
+        def synthesize(self, **_kw):
+            return b"ID3"
 
     with patch("l7.service.generate.HedraClient", return_value=DeadHedra()), \
          patch("l7.service.generate.ElevenLabsClient", return_value=GoodEleven()):
@@ -448,8 +448,8 @@ def test_check_keys_reports_each_provider(fake_pipeline, capsys):
             return {"remaining": 1}
 
     class DeadEleven:
-        def list_voices(self):
-            raise ElevenLabsError("GET /voices → 401: invalid_api_key")
+        def synthesize(self, **_kw):
+            raise ElevenLabsError("POST /text-to-speech/v → 401: invalid_api_key")
 
     with patch("l7.service.generate.HedraClient", return_value=GoodHedra()), \
          patch("l7.service.generate.ElevenLabsClient", return_value=DeadEleven()):
@@ -458,7 +458,7 @@ def test_check_keys_reports_each_provider(fake_pipeline, capsys):
     out = capsys.readouterr().out
     assert code == 2
     assert "hedra:      OK" in out
-    assert "elevenlabs: INVALID" in out
+    assert "elevenlabs: INVALID KEY" in out
 
 
 class MockV3:
@@ -553,13 +553,106 @@ def test_v3_check_keys_and_credits(fake_pipeline, capsys):
     _add_eleven_config(l7)
 
     class GoodEleven:
-        def list_voices(self):
-            return []
+        def synthesize(self, **_kw):
+            return b"ID3"
 
     assert _run_v3(l7, MockV3(), GoodEleven(), extra=["--check-keys"]) == 0
     out = capsys.readouterr().out
-    assert "hedra:      OK  (v3" in out and "elevenlabs: OK" in out
+    assert "hedra:      OK  (v3, API wallet 42.0" in out and "elevenlabs: OK" in out
 
     assert _run_v3(l7, MockV3(), GoodEleven(), extra=["--credits-available"]) == 0
     # $42.00 in minor units, so the shell floor of 20 means "under $0.20"
     assert capsys.readouterr().out.strip().splitlines()[-1] == "4200"
+
+
+def test_scoped_elevenlabs_key_is_named_not_called_invalid(fake_pipeline, capsys):
+    """A key without voices_read can still synthesise; the check must not fail
+    it for a permission the render never uses — only for the ones it does."""
+    from l7.service.elevenlabs_client import ElevenLabsError
+    auto, l7 = fake_pipeline
+    _add_eleven_config(l7)
+
+    class ScopedOK:                      # has text_to_speech, lacks voices_read
+        def synthesize(self, **_kw):
+            return b"ID3"
+        def list_voices(self):
+            raise ElevenLabsError("401: missing the permission voices_read")
+
+    assert _run_v3(l7, MockV3(), ScopedOK(), extra=["--check-keys"]) == 0
+    assert "elevenlabs: OK" in capsys.readouterr().out
+
+    class NoTTS:
+        def synthesize(self, **_kw):
+            raise ElevenLabsError(
+                'POST /text-to-speech/v → 401: {"detail":{"message":"The API key you '
+                'used is missing the permission text_to_speech to execute this"}}')
+
+    assert _run_v3(l7, MockV3(), NoTTS(), extra=["--check-keys"]) == 2
+    assert "KEY LACKS PERMISSION text_to_speech" in capsys.readouterr().out
+
+
+def test_empty_v3_wallet_fails_the_key_check(fake_pipeline, capsys):
+    auto, l7 = fake_pipeline
+    _add_eleven_config(l7)
+
+    class Broke(MockV3):
+        def get_balance(self):
+            return {"balance": 0.0, "currency": "USD"}
+
+    class GoodEleven:
+        def synthesize(self, **_kw):
+            return b"ID3"
+
+    assert _run_v3(l7, Broke(), GoodEleven(), extra=["--check-keys"]) == 2
+    out = capsys.readouterr().out
+    assert "API WALLET EMPTY" in out
+    assert "elevenlabs: OK" in out
+
+
+def _diag(l7, v3, capsys):
+    cfg = json.loads((l7 / "data/config.json").read_text(encoding="utf-8"))
+    cfg["hedra"]["workspace_id"] = "340608"
+    (l7 / "data/config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    with patch("l7.service.generate.is_v3_key", return_value=True), \
+         patch("l7.service.generate.HedraV3Client", return_value=v3):
+        gen_mod.main(["--lecture", "l7", "--check-credits",
+                      "--config", str(l7 / "data/config.json")])
+    return capsys.readouterr().out
+
+
+class _Diag(MockV3):
+    key_id = "k_live_X"
+
+    def __init__(self, balance, key_ws, txs):
+        super().__init__()
+        self._b, self._ws, self._txs = balance, key_ws, txs
+
+    def get_balance(self):
+        return {"balance": self._b, "currency": "USD", "spent": 0}
+
+    def list_keys(self):
+        return [{"key_id": "k_live_X", "workspace_id": self._ws, "name": "n"}]
+
+    def list_transactions(self):
+        return self._txs
+
+
+def test_diagnostic_names_a_key_from_the_wrong_workspace(fake_pipeline, capsys):
+    auto, l7 = fake_pipeline
+    out = _diag(l7, _Diag(0.0, "777", []), capsys)
+    assert "workspace_id=777" in out
+    assert "bills workspace 777, but the money was in 340608" in out
+
+
+def test_diagnostic_names_an_unfunded_api_wallet(fake_pipeline, capsys):
+    auto, l7 = fake_pipeline
+    out = _diag(l7, _Diag(0.0, "340608", []), capsys)
+    assert "never been funded" in out and "separate from plan credits" in out
+
+
+def test_diagnostic_funded(fake_pipeline, capsys):
+    auto, l7 = fake_pipeline
+    out = _diag(l7, _Diag(25.0, "340608",
+                          [{"kind": "funds_added", "amount": 25, "currency": "USD",
+                            "created_at": "2026-12-07T10:00:00"}]), capsys)
+    assert "Funded." in out and "funds_added" in out

@@ -120,6 +120,19 @@ class HedraV3Client:
         """GET /v3/balance — also the cheapest way to prove the key works."""
         return self._request("GET", "/balance").json()
 
+    def list_keys(self) -> list[dict[str, Any]]:
+        """GET /v3/keys — each key carries the workspace_id it bills."""
+        return self._request("GET", "/keys").json().get("data") or []
+
+    def list_transactions(self) -> list[dict[str, Any]]:
+        """GET /v3/transactions — every movement of this workspace's API wallet:
+        funds added, jobs charged, refunds. Empty means it was never funded."""
+        return self._request("GET", "/transactions").json().get("data") or []
+
+    @property
+    def key_id(self) -> str:
+        return self.api_key.split(":", 1)[0]
+
     # ----------------------------------------------------------------- files
     def upload_file(self, path: Path) -> str:
         """POST /v3/files — returns a presigned URL usable as a job input.
