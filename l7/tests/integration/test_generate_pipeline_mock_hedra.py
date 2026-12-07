@@ -459,3 +459,107 @@ def test_check_keys_reports_each_provider(fake_pipeline, capsys):
     assert code == 2
     assert "hedra:      OK" in out
     assert "elevenlabs: INVALID" in out
+
+
+class MockV3:
+    """Stands in for HedraV3Client; records the calls the pipeline makes."""
+
+    def __init__(self, fail_ids=()):
+        self.uploads, self.submits, self.fail_ids = [], [], set(fail_ids)
+
+    def get_balance(self):
+        return {"balance": 42.0, "currency": "USD"}
+
+    def upload_file(self, path):
+        self.uploads.append(Path(path).name)
+        return f"https://cdn/{Path(path).name}"
+
+    def submit_avatar(self, **kw):
+        self.submits.append(kw)
+        return f"job_{len(self.submits)}"
+
+    def wait_for_video(self, job_id, **_kw):
+        n = int(job_id.split("_")[1])
+        if n in self.fail_ids:
+            from l7.service.hedra_client import HedraError
+            raise HedraError(f"job {job_id} failed: synthetic")
+        return {"status": "COMPLETED", "outputs": [{"url": f"https://cdn/{job_id}.mp4"}],
+                "cost": 0.9, "currency": "USD"}
+
+    @staticmethod
+    def video_url(result):
+        return result["outputs"][0]["url"]
+
+    def download(self, url, dest):
+        Path(dest).write_bytes(b"MP4" + url.encode())
+
+
+def _run_v3(l7, v3, eleven, extra=()):
+    with patch("l7.service.generate.is_v3_key", return_value=True), \
+         patch("l7.service.generate.HedraV3Client", return_value=v3), \
+         patch("l7.service.generate.ElevenLabsClient", return_value=eleven):
+        return gen_mod.main(["--lecture", "l7", "--no-git", "--no-compress",
+                             "--config", str(l7 / "data/config.json"), *extra])
+
+
+def test_v3_key_renders_through_hedra_avatar(fake_pipeline):
+    auto, l7 = fake_pipeline
+    _add_eleven_config(l7)
+    v3, eleven = MockV3(), MockEleven()
+
+    def _legacy(*_a, **_k):
+        raise AssertionError("legacy HedraClient must not be built for a v3 key")
+
+    with patch("l7.service.generate.HedraClient", side_effect=_legacy):
+        code = _run_v3(l7, v3, eleven)
+
+    assert code == 0
+    # avatar uploaded once, then one mp3 per slide
+    assert v3.uploads[0] == "avatar.jpg"
+    assert sum(u.endswith(".mp3") for u in v3.uploads) == 3
+    assert len(v3.submits) == 3
+    s0 = v3.submits[0]
+    assert s0["image_url"] == "https://cdn/avatar.jpg"
+    assert s0["audio_url"].endswith(".mp3")
+    assert s0["aspect_ratio"] == "1:1" and s0["resolution"] == "540p"
+    for sid in (1, 2, 3):
+        assert (l7 / f"videos/{sid}.mp4").read_bytes().startswith(b"MP4")
+    m = json.loads((l7 / "data/manifest.json").read_text(encoding="utf-8"))
+    assert all(m["slides"][str(i)]["status"] == "ok" for i in (1, 2, 3))
+
+
+def test_v3_failed_job_is_recorded_and_the_rest_continue(fake_pipeline):
+    auto, l7 = fake_pipeline
+    _add_eleven_config(l7)
+    code = _run_v3(l7, MockV3(fail_ids={2}), MockEleven())
+    assert code == 1
+    m = json.loads((l7 / "data/manifest.json").read_text(encoding="utf-8"))
+    assert m["slides"]["1"]["status"] == "ok"
+    assert m["slides"]["2"]["status"] == "failed"
+    assert m["slides"]["3"]["status"] == "ok"
+
+
+def test_v3_skips_unchanged_slides(fake_pipeline):
+    auto, l7 = fake_pipeline
+    _add_eleven_config(l7)
+    _run_v3(l7, MockV3(), MockEleven())
+    again = MockV3()
+    assert _run_v3(l7, again, MockEleven()) == 0
+    assert again.submits == []            # nothing re-rendered, nothing billed
+
+
+def test_v3_check_keys_and_credits(fake_pipeline, capsys):
+    auto, l7 = fake_pipeline
+    _add_eleven_config(l7)
+
+    class GoodEleven:
+        def list_voices(self):
+            return []
+
+    assert _run_v3(l7, MockV3(), GoodEleven(), extra=["--check-keys"]) == 0
+    out = capsys.readouterr().out
+    assert "hedra:      OK  (v3" in out and "elevenlabs: OK" in out
+
+    assert _run_v3(l7, MockV3(), GoodEleven(), extra=["--credits-available"]) == 0
+    # $42.00 in minor units, so the shell floor of 20 means "under $0.20"
+    assert capsys.readouterr().out.strip().splitlines()[-1] == "4200"

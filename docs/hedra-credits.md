@@ -3,6 +3,17 @@
 Everything here is measured from this repo's own runs, not from marketing pages.
 Where a published figure disagrees, the measured one is what actually got billed.
 
+> **Hedra API v3 (December 2026).** New Hedra keys look like
+> `k_live_<id>:sk_<secret>` and work only against `https://api.hedra.com/v3`.
+> The pipeline detects the key's shape and switches automatically: ElevenLabs
+> narration → `POST /v3/files` → `POST /v3/models/hedra-avatar` → poll
+> `/v3/jobs/{id}/status` → download `outputs[0].url`. On v3 the **key itself
+> selects the billed workspace** — `workspace_id` in config.json is ignored, so
+> section 2 below applies to legacy `sk_hedra_…` keys only. Balance is reported
+> in money (`GET /v3/balance`), not credits, and each finished job reports its
+> own `cost`. The per-second figures below were measured on the legacy API and
+> have not been re-measured on v3.
+
 ## 1. The unit cost
 
 | | |

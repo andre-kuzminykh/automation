@@ -39,6 +39,7 @@ from .elevenlabs_client import (
     speed_for_duration,
 )
 from .hedra_client import HedraClient, HedraError
+from .hedra_v3_client import HedraV3Client, is_v3_key
 from .logging_setup import setup_logging
 from .manifest_store import ManifestStore
 from .slide_repository import SlideRepository, SlidesSchemaError
@@ -223,6 +224,188 @@ def _parse_id_set(raw: str) -> set[int]:
     return {int(x.strip()) for x in raw.split(",") if x.strip()}
 
 
+
+def _compress_in_place(src: Path, log) -> None:
+    """Same ffmpeg recipe as the legacy path: Hedra's raw output is 30+ MB."""
+    import subprocess
+    size_before = src.stat().st_size
+    if size_before < 5 * 1024 * 1024:
+        return
+    tmp = src.with_suffix(".compressed.mp4")
+    log.info("compress_start", extra={"file": src.name, "size_before": size_before})
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src),
+             "-vcodec", "libx264", "-crf", "28", "-preset", "fast",
+             "-acodec", "aac", "-b:a", "96k", "-movflags", "+faststart",
+             str(tmp)],
+            check=True, capture_output=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        log.warning("compress_skipped", extra={"file": src.name, "err": str(exc)[:200]})
+        tmp.unlink(missing_ok=True)
+        return
+    size_after = tmp.stat().st_size
+    if 0 < size_after < size_before:
+        tmp.replace(src)
+        log.info("compress_ok", extra={"file": src.name, "size_before": size_before,
+                                       "size_after": size_after})
+    else:
+        tmp.unlink(missing_ok=True)
+
+
+def _main_v3(*, args, config, paths, repo, manifest, all_slides, slides,
+             regen, filename_pattern, log) -> int:
+    """Render through Hedra API v3: ElevenLabs narration + hedra-avatar model."""
+    try:
+        client = HedraV3Client()
+    except HedraError as exc:
+        log.error("hedra_init_failed", extra={"err": str(exc)})
+        return 2
+
+    el_cfg = config.get("elevenlabs") or {}
+
+    if args.check_keys:
+        ok = True
+        try:
+            bal = client.get_balance()
+            print(f"hedra:      OK  (v3, balance {bal.get('balance')} {bal.get('currency', '')})")
+        except HedraError as exc:
+            ok = False
+            print(f"hedra:      INVALID  {str(exc)[:160]}")
+        if el_cfg.get("voice_id"):
+            try:
+                ElevenLabsClient().list_voices()
+                print("elevenlabs: OK")
+            except ElevenLabsError as exc:
+                ok = False
+                print(f"elevenlabs: INVALID  {str(exc)[:160]}")
+        return 0 if ok else 2
+
+    if args.check_credits:
+        try:
+            bal = client.get_balance()
+        except HedraError as exc:
+            log.error("check_credits_failed", extra={"err": str(exc)})
+            return 2
+        print(json.dumps(bal, ensure_ascii=False, indent=2))
+        print("\n--- what matters ---")
+        print(f"api: v3   balance: {bal.get('balance')} {bal.get('currency', '')}"
+              f"   spent: {bal.get('spent')}")
+        print("The v3 key itself selects the billed workspace; workspace_id in "
+              "config.json is not used on this path.")
+        return 0
+
+    if args.credits_available:
+        # Shell preflights compare this against a small floor. v3 reports money,
+        # not credits, so print minor units (cents) for a real currency: the
+        # floor of 20 then means "under $0.20", i.e. cannot render anything.
+        try:
+            bal = client.get_balance()
+        except HedraError as exc:
+            log.error("check_credits_failed", extra={"err": str(exc)})
+            return 2
+        amount = float(bal.get("balance") or 0)
+        currency = str(bal.get("currency") or "").lower()
+        print(int(amount) if "credit" in currency else int(amount * 100))
+        return 0
+
+    if not el_cfg.get("voice_id"):
+        log.error("v3_needs_audio",
+                  extra={"note": "hedra-avatar is audio-driven; configure the "
+                                 "elevenlabs block in config.json"})
+        return 2
+
+    try:
+        eleven = ElevenLabsClient()
+        stability = resolve_stability(el_cfg.get("stability"))
+    except ElevenLabsError as exc:
+        log.error("elevenlabs_init_failed", extra={"err": str(exc)})
+        return 2
+    eleven_settings = {
+        "voice_id": el_cfg["voice_id"],
+        "model_id": el_cfg.get("model_id", "eleven_multilingual_v2"),
+        "stability": stability,
+        "similarity_boost": el_cfg.get("similarity_boost"),
+        "style": el_cfg.get("style"),
+        "speed": el_cfg.get("speed"),
+        "use_speaker_boost": el_cfg.get("use_speaker_boost"),
+        "output_format": el_cfg.get("output_format", "mp3_44100_128"),
+        "language_code": el_cfg.get("language_code"),
+    }
+    hcfg = config["hedra"]
+    # hedra-avatar's prompt steers delivery, not lip-sync (the audio does that),
+    # so a short description beats pasting the whole narration.
+    prompt = hcfg.get("v3_prompt") or (
+        "A person speaking calmly and naturally to the camera.")
+    log.info("render_plan", extra={
+        "api": "v3", "model": "hedra-avatar",
+        "resolution": hcfg["resolution"], "aspect_ratio": hcfg["aspect_ratio"],
+        "voice_id": el_cfg["voice_id"], "speed": el_cfg.get("speed"),
+        "slides": [s.id for s in slides]})
+
+    avatar_source = (config.get("avatar_image") or {}).get("source_url", "")
+    if not _ensure_avatar_file(paths["avatar"], avatar_source, log):
+        log.error("avatar_missing", extra={"path": str(paths["avatar"])})
+        return 2
+    try:
+        # Presigned upload URLs expire, so the avatar is uploaded once per run.
+        image_url = client.upload_file(paths["avatar"])
+    except HedraError as exc:
+        log.error("avatar_upload_failed", extra={"err": str(exc)})
+        return 2
+
+    ok, skipped, failed = [], [], []
+    for slide in slides:
+        target = paths["videos_dir"] / slide.filename(filename_pattern)
+        prev = manifest.get_slide(slide.id)
+        if (slide.id not in regen and target.exists()
+                and prev.get("text_sha256") == slide.text_sha256
+                and prev.get("status") == "ok"):
+            log.info("slide_skip", extra={"slide": slide.id})
+            skipped.append(slide.id)
+            continue
+        try:
+            log.info("slide_audio_elevenlabs", extra={"slide": slide.id})
+            audio = eleven.synthesize(text=slide.narration, **eleven_settings)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                mp3 = Path(tmpdir) / f"{repo.lecture.id}-{slide.id}.mp3"
+                mp3.write_bytes(audio)
+                audio_url = client.upload_file(mp3)
+            job_id = client.submit_avatar(
+                image_url=image_url, audio_url=audio_url, prompt=prompt,
+                aspect_ratio=hcfg["aspect_ratio"], resolution=hcfg["resolution"])
+            log.info("slide_submitted", extra={"slide": slide.id, "job_id": job_id})
+            result = client.wait_for_video(
+                job_id, timeout=args.poll_timeout, interval=args.poll_interval)
+            client.download(client.video_url(result), target)
+        except (HedraError, ElevenLabsError, requests.RequestException) as exc:
+            log.error("slide_failed", extra={"slide": slide.id, "err": str(exc)})
+            manifest.merge_slide_result(slide.id, status="failed", error=str(exc),
+                                        text_sha256=slide.text_sha256)
+            manifest.write_atomic()
+            failed.append(slide.id)
+            continue
+
+        if args.compress:
+            _compress_in_place(target, log)
+        manifest.merge_slide_result(
+            slide.id, status="ok", hedra_generation_id=job_id,
+            text_sha256=slide.text_sha256, file_sha256=_file_sha256(target))
+        manifest.write_atomic()
+        log.info("slide_ok", extra={"slide": slide.id, "file": target.name,
+                                    "size": target.stat().st_size,
+                                    "cost": result.get("cost"),
+                                    "currency": result.get("currency")})
+        ok.append(slide.id)
+
+    print(f"OK: {len(ok)} / SKIPPED: {len(skipped)} / FAILED: {len(failed)}")
+    if failed:
+        print(f"FAILED ids: {sorted(failed)}")
+        return 1
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     log = setup_logging()
@@ -277,6 +460,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             },
         )
         return 0
+
+    # --- Hedra API v3 ---------------------------------------------------------
+    # Keys issued since Hedra moved to /v3 are "<key_id>:<secret>" and are not
+    # accepted by the legacy /web-app/public API. Route on the key's shape so the
+    # same commands keep working whichever key is on disk.
+    hedra_key = os.environ.get("HEDRA_API_KEY") or HedraV3Client._key_from_file()
+    if is_v3_key(hedra_key):
+        return _main_v3(args=args, config=config, paths=paths, repo=repo,
+                        manifest=manifest, all_slides=all_slides, slides=slides,
+                        regen=regen, filename_pattern=filename_pattern, log=log)
 
     # --- Hedra setup ----------------------------------------------------------
     client = HedraClient()
